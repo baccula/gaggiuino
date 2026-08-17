@@ -12,6 +12,7 @@ void scalesInit(float scalesF1, float scalesF2);
 void scalesTare(void);
 Measurement scalesGetWeight(void);
 bool scalesIsPresent(void);
+bool scalesUsingRemote(void);
 float scalesDripTrayWeight();
 
 #endif

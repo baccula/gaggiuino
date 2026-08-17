@@ -18,6 +18,27 @@ PredictiveWeight predictiveWeight;
 
 SensorState currentState;
 
+// Capture remote-scale availability at shot start. A scale that disappears or
+// first appears mid-shot is ignored until the next shot, avoiding a jump
+// between absolute scale weight and the predictive accumulator.
+bool remoteScaleArmedForShot = false;
+bool remoteScaleFailureLatched = false;
+bool automaticTarePending = false;
+bool remoteScalePostTareConfirmed = false;
+uint32_t remoteScaleTareBaselineMillis = 0;
+Measurement lastAcceptedRemoteWeight{ .value = 0.f, .millis = 0 };
+uint32_t remoteScaleRateValidationAfter = 0;
+
+static bool remoteScaleChangePlausible(const Measurement& current,
+                                       const Measurement& previous) {
+  if (previous.millis == 0 || current.millis == previous.millis) {
+    return previous.millis == 0 || current.value == previous.value;
+  }
+  const uint32_t deltaMillis = current.millis - previous.millis;
+  const float maximumChange = 0.5f + 20.f * deltaMillis / 1000.f;
+  return fabs(current.value - previous.value) <= maximumChange;
+}
+
 OPERATION_MODES selectedOperationalMode;
 
 eepromValues_t runningCfg;
@@ -152,24 +173,109 @@ static void sensorsReadWeight(void) {
   uint32_t elapsedTime = millis() - scalesTimer;
 
   if (elapsedTime > GET_SCALES_READ_EVERY) {
-    currentState.scalesPresent = scalesIsPresent();
+    const bool remoteScalePresent = scalesUsingRemote();
+    const bool scalePresent = scalesIsPresent();
+
+    if (brewActive && remoteScaleArmedForShot && !remoteScalePresent) {
+      remoteScaleFailureLatched = true;
+    }
+
+    const bool remoteScaleAllowed =
+      !brewActive || (remoteScaleArmedForShot && !remoteScaleFailureLatched);
+    currentState.scalesPresent =
+      scalePresent && (!remoteScalePresent || remoteScaleAllowed);
     if (currentState.scalesPresent) {
+      const Measurement measuredWeight = scalesGetWeight();
+      bool remoteTareServiced = false;
+      bool remoteSampleUsable = true;
+      if (brewActive && remoteScalePresent &&
+          static_cast<int32_t>(millis() - remoteScaleRateValidationAfter) >= 0 &&
+          !remoteScaleChangePlausible(measuredWeight, lastAcceptedRemoteWeight)) {
+        remoteScaleFailureLatched = true;
+        remoteScalesInvalidate();
+        currentState.scalesPresent = false;
+      }
+
+      if (!currentState.scalesPresent) {
+        weightMeasurements.clear();
+        currentState.weight = 0.f;
+        currentState.weightFlow = 0.f;
+        currentState.smoothedWeightFlow = 0.f;
+        scalesTimer = millis();
+        return;
+      }
+
       if (currentState.tarePending) {
+        if (remoteScalePresent) {
+          // The remote tare command is asynchronous. Remember the last sample
+          // that existed before the request and refuse to use it as proof that
+          // output flow has begun.
+          remoteScalePostTareConfirmed = false;
+          remoteScaleTareBaselineMillis = measuredWeight.millis;
+          remoteTareServiced = true;
+          remoteSampleUsable = false;
+        }
         scalesTare();
         weightMeasurements.clear();
-        weightMeasurements.add(scalesGetWeight());
         currentState.tarePending = false;
+        automaticTarePending = false;
       }
-      else {
-        weightMeasurements.add(scalesGetWeight());
+      if (remoteScalePresent) {
+        // The C3 bridge withholds UART weight packets while it verifies tare,
+        // then resumes only after consecutive valid frames. Independently
+        // require a new near-zero frame here before remote weight may force the
+        // predictive output-flow latch.
+        if (!remoteTareServiced && !remoteScalePostTareConfirmed &&
+            measuredWeight.millis != remoteScaleTareBaselineMillis &&
+            fabs(measuredWeight.value) <= 0.3f) {
+          remoteScalePostTareConfirmed = true;
+        }
+        if (!remoteScalePostTareConfirmed) {
+          remoteSampleUsable = false;
+        }
       }
+
+      if (!remoteSampleUsable) {
+        // Do not expose the cached pre-tare reading as live or shot weight
+        // while the asynchronous remote tare is being verified.
+        weightMeasurements.clear();
+        currentState.weight = 0.f;
+        currentState.weightFlow = 0.f;
+        currentState.smoothedWeightFlow = 0.f;
+        if (brewActive) {
+          currentState.shotWeight = 0.f;
+        }
+        scalesTimer = millis();
+        return;
+      }
+
+      if (remoteScalePresent) {
+        lastAcceptedRemoteWeight = measuredWeight;
+      }
+      weightMeasurements.add(measuredWeight);
       currentState.weight = weightMeasurements.latest().value;
 
       if (brewActive) {
         currentState.shotWeight = currentState.tarePending ? 0.f : currentState.weight;
+        // A verified remote reading above the same threshold used by the
+        // predictive path is definitive evidence that output flow has begun.
+        // Latch that fact so pump-flow accumulation can continue from the last
+        // real weight if the remote scale disappears later in this shot.
+        if (remoteScaleArmedForShot && remoteScalePresent &&
+            remoteScalePostTareConfirmed &&
+            currentState.weight > 0.4f) {
+          predictiveWeight.setIsForceStarted(true);
+        }
         currentState.weightFlow = fmax(0.f, weightMeasurements.measurementChange().changeSpeed());
         currentState.smoothedWeightFlow = smoothScalesFlow.updateEstimate(currentState.weightFlow);
       }
+    }
+    else {
+      // Never expose retained scale data after a disconnect or stale timeout.
+      weightMeasurements.clear();
+      currentState.weight = 0.f;
+      currentState.weightFlow = 0.f;
+      currentState.smoothedWeightFlow = 0.f;
     }
     scalesTimer = millis();
   }
@@ -206,7 +312,10 @@ static void calculateWeightAndFlow(void) {
 
   if (brewActive) {
     // Marking for tare in case smth has gone wrong and it has exited tare already.
-    if (currentState.weight < -.3f) currentState.tarePending = true;
+    if (currentState.weight < -.3f && !currentState.tarePending) {
+      currentState.tarePending = true;
+      automaticTarePending = true;
+    }
 
     if (elapsedTime > REFRESH_FLOW_EVERY) {
       flowTimer = millis();
@@ -447,7 +556,10 @@ void lcdLoadDefaultProfileTrigger(void) {
 
 void lcdScalesTareTrigger(void) {
   LOG_VERBOSE("Tare scales");
-  if (currentState.scalesPresent) currentState.tarePending = true;
+  if (currentState.scalesPresent) {
+    currentState.tarePending = true;
+    automaticTarePending = false;
+  }
 }
 
 void lcdHomeScreenScalesTrigger(void) {
@@ -459,6 +571,7 @@ void lcdBrewGraphScalesTareTrigger(void) {
   LOG_VERBOSE("Predictive scales tare action completed!");
   if (currentState.scalesPresent) {
     currentState.tarePending = true;
+    automaticTarePending = false;
   }
   else {
     currentState.shotWeight = 0.f;
@@ -746,7 +859,7 @@ static void brewDetect(void) {
   if (currentState.brewSwitchState) {
     if (!paramsReset) {
       lcdWakeUp();
-      brewParamsReset();
+      brewParamsReset(false);
       paramsReset = true;
       brewActive = true;
     }
@@ -757,23 +870,49 @@ static void brewDetect(void) {
     brewActive = false;
     currentState.pumpClicks = getAndResetClickCounter();
     if (paramsReset) {
-      brewParamsReset();
+      // Preserve the external scale's final yield at brew-switch-off. The
+      // armed flag also covers a remote scale that failed during the shot;
+      // current presence covers one that first appeared mid-shot. HX711 and
+      // pure predictive operation retain the original full-reset behavior.
+      const bool preserveRemoteEndState =
+        remoteScaleArmedForShot || scalesUsingRemote();
+      brewParamsReset(preserveRemoteEndState);
       paramsReset = false;
     }
   }
 }
 
-static void brewParamsReset(void) {
-  currentState.tarePending = true;
-  currentState.shotWeight  = 0.f;
+static void brewParamsReset(bool preserveRemoteEndState) {
+  remoteScaleFailureLatched = false;
+  remoteScaleArmedForShot = scalesUsingRemote();
+  lastAcceptedRemoteWeight = Measurement{ .value = 0.f, .millis = 0 };
+  // Tare can legitimately make the absolute reading jump. Begin rate checks
+  // only after the bridge's bounded tare verification/re-arm window.
+  remoteScaleRateValidationAfter = millis() + 1500;
+  if (preserveRemoteEndState) {
+    // A start-of-brew tare can remain pending if the remote disappears before
+    // the next scale poll. Cancel only that automatic request; an explicit UI
+    // tare clears this provenance flag and must remain pending.
+    if (automaticTarePending) {
+      currentState.tarePending = false;
+      automaticTarePending = false;
+    }
+  }
+  else {
+    remoteScalePostTareConfirmed = false;
+    remoteScaleTareBaselineMillis = 0;
+    currentState.tarePending = true;
+    automaticTarePending = currentState.brewSwitchState;
+    currentState.shotWeight = 0.f;
+    currentState.weight = 0.f;
+    weightMeasurements.clear();
+  }
   currentState.pumpFlow    = 0.f;
-  currentState.weight      = 0.f;
   currentState.waterPumped = 0.f;
   brewingTimer             = millis();
   flowTimer                = brewingTimer;
   systemHealthTimer        = brewingTimer + HEALTHCHECK_EVERY;
 
-  weightMeasurements.clear();
   predictiveWeight.reset();
   phaseProfiler.reset();
 }

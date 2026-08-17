@@ -81,7 +81,7 @@ bool GlobalStopConditions::isReached(const SensorState& state, uint32_t timeInSh
   }
 
   auto stopOn = this;
-  float flow = state.weight > 0.4f ? state.smoothedWeightFlow : state.smoothedPumpFlow;
+  float flow = state.scalesPresent ? state.smoothedWeightFlow : state.smoothedPumpFlow;
 
   return (stopOn->weight > 0.f && predictTargerAchieved(stopOn->weight, state.shotWeight, flow, 0.5f)) ||
     (stopOn->waterPumped > 0.f && state.waterPumped > stopOn->waterPumped) ||

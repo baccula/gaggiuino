@@ -186,6 +186,24 @@ void test_phases_stay_constant() {
   TEST_ASSERT_EQUAL(2, profile.phases[1].target.end);
 }
 
+void test_global_weight_prediction_uses_scale_presence_to_choose_flow() {
+  GlobalStopConditions stopConditions{ .weight = 35.f };
+  SensorState mockedState{};
+  mockedState.shotWeight = 34.f;
+  mockedState.smoothedWeightFlow = 4.f;
+  mockedState.smoothedPumpFlow = 0.f;
+
+  mockedState.scalesPresent = true;
+  TEST_ASSERT_TRUE(stopConditions.isReached(mockedState, 2000));
+
+  mockedState.scalesPresent = false;
+  TEST_ASSERT_FALSE(stopConditions.isReached(mockedState, 2000));
+
+  mockedState.smoothedWeightFlow = 0.f;
+  mockedState.smoothedPumpFlow = 4.f;
+  TEST_ASSERT_TRUE(stopConditions.isReached(mockedState, 2000));
+}
+
 void runAllPressureProfilerTests() {
   RUN_TEST(test_current_phase_calculation);
   RUN_TEST(test_get_pressure_for_phase);
@@ -195,4 +213,5 @@ void runAllPressureProfilerTests() {
   RUN_TEST(test_phases_with_weight_stop_condition);
   RUN_TEST(test_phases_with_stop_conditions_and_skipped_phases);
   RUN_TEST(test_phases_stay_constant);
+  RUN_TEST(test_global_weight_prediction_uses_scale_presence_to_choose_flow);
 }

@@ -6,5 +6,6 @@
 void remoteScalesTare(void);
 Measurement remoteScalesGetWeight(void);
 bool remoteScalesIsPresent(void);
+void remoteScalesInvalidate(void);
 
 #endif

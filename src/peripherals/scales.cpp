@@ -81,11 +81,15 @@ Measurement scalesGetWeight(void) {
 }
 
 bool scalesIsPresent(void) {
-  // Forced predicitve scales in case someone with actual hardware scales wants to use them.
+  // Forced predictive scales disable the HX711 load cells, not a remote scale.
   if (FORCE_PREDICTIVE_SCALES) {
-    return false;
+    return remoteScalesIsPresent();
   }
   return hwScalesPresent || remoteScalesIsPresent();
+}
+
+bool scalesUsingRemote(void) {
+  return !hwScalesPresent && remoteScalesIsPresent();
 }
 
 float scalesDripTrayWeight() {
